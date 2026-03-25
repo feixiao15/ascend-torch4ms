@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import argparse
-import types
 from pathlib import Path
 
 import torch
@@ -13,29 +12,6 @@ from torchvision.datasets import CIFAR10
 import torch4ms
 from torch4ms.autograd.ms_autograd_function import extract_and_wrap_loss_fn
 from torch4ms.optim import Torch4msOptimizer
-
-
-def adapt_resnet_forward_for_torch4ms(model: nn.Module) -> None:
-    # 规避 torch.flatten 在当前 torch4ms 版本的参数兼容问题
-    def _forward_impl_no_flatten(self, x):
-        x = self.conv1(x)
-        x = self.bn1(x)
-        x = self.relu(x)
-        x = self.maxpool(x)
-        x = self.layer1(x)
-        x = self.layer2(x)
-        x = self.layer3(x)
-        x = self.layer4(x)
-        x = self.avgpool(x)
-        x = x.reshape(x.shape[0], -1)
-        x = self.fc(x)
-        return x
-
-    model._forward_impl = types.MethodType(_forward_impl_no_flatten, model)
-
-
-def one_hot_targets(y: torch.Tensor, num_classes: int) -> torch.Tensor:
-    return torch.nn.functional.one_hot(y.long(), num_classes=num_classes).to(torch.float32)
 
 
 def build_loaders(data_root: Path, batch_size: int, num_workers: int, use_fake_data: bool):
@@ -80,8 +56,7 @@ def evaluate(model, criterion, val_batches, device):
         for x, y in val_batches:
             x, y = x.to(device), y.to(device)
             logits = model(x)
-            y_oh = one_hot_targets(y, num_classes=10).to(device)
-            loss = criterion(logits, y_oh)
+            loss = criterion(logits, y)
             total_loss += loss.item() * x.size(0)
             total_correct += (logits.argmax(dim=1) == y).sum().item()
             total += y.size(0)
@@ -124,11 +99,8 @@ def main():
             break
 
     model = models.resnet18(num_classes=10)
-    # 兼容当前 torch4ms + mindspore 版本：避开 max_pool2d 映射差异
-    model.maxpool = nn.Identity()
-    adapt_resnet_forward_for_torch4ms(model)
     model = model.to(device)
-    criterion = nn.MSELoss()
+    criterion = nn.CrossEntropyLoss()
     optimizer = Torch4msOptimizer(optim.SGD(model.parameters(), lr=args.lr, momentum=0.9), model)
 
     model.train()
@@ -137,8 +109,7 @@ def main():
     with env:
         for step, (x, y) in enumerate(train_batches, start=1):
             x, y = x.to(device), y.to(device)
-            y_oh = one_hot_targets(y, num_classes=10).to(device)
-            loss_wrap = extract_and_wrap_loss_fn(model, criterion, x, y_oh)
+            loss_wrap = extract_and_wrap_loss_fn(model, criterion, x, y)
             loss = loss_wrap.output
             loss.backward(module=model)
             optimizer.step()
@@ -146,7 +117,7 @@ def main():
 
             with torch.no_grad():
                 logits = model(x)
-                batch_loss = criterion(logits, y_oh).item()
+                batch_loss = criterion(logits, y).item()
                 batch_correct = (logits.argmax(dim=1) == y).sum().item()
 
             total_loss += batch_loss * x.size(0)

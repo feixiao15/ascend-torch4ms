@@ -448,18 +448,20 @@ def extract_and_wrap_loss_fn(module: torch.nn.Module, loss_fn: Callable, *module
             return None
 
         reduction = getattr(loss_fn, "reduction", "mean")
-        diff = ms_output - ms_target
 
         # -------- 回归类 --------
         if isinstance(loss_fn, torch.nn.MSELoss):
+            diff = ms_output - ms_target
             per_elem = ops.square(diff)
             return _apply_reduction(per_elem, reduction)
 
         if isinstance(loss_fn, torch.nn.L1Loss):
+            diff = ms_output - ms_target
             per_elem = ops.abs(diff)
             return _apply_reduction(per_elem, reduction)
 
         if isinstance(loss_fn, torch.nn.SmoothL1Loss):
+            diff = ms_output - ms_target
             beta = float(getattr(loss_fn, "beta", 1.0))
             abs_diff = ops.abs(diff)
             if beta == 0.0:
@@ -473,6 +475,7 @@ def extract_and_wrap_loss_fn(module: torch.nn.Module, loss_fn: Callable, *module
             return _apply_reduction(per_elem, reduction)
 
         if isinstance(loss_fn, torch.nn.HuberLoss):
+            diff = ms_output - ms_target
             delta = float(getattr(loss_fn, "delta", 1.0))
             abs_diff = ops.abs(diff)
             per_elem = ops.where(
@@ -511,9 +514,7 @@ def extract_and_wrap_loss_fn(module: torch.nn.Module, loss_fn: Callable, *module
             weight = getattr(loss_fn, "weight", None)
 
             tgt = ms_target.astype(ms.int32)
-            # TODO: 恢复 ignore_index 的精确处理。当前环境下 not_equal 在该路径存在形状异常。
-            # 先保证常见分类标签(>=0)可稳定训练。
-            valid_mask = ops.ones_like(tgt).astype(ms.bool_)
+            valid_mask = ops.not_equal(tgt, ms.Tensor(ignore_index, dtype=tgt.dtype))
             safe_tgt = ops.where(valid_mask, tgt, ops.zeros_like(tgt))
 
             log_probs = ops.log_softmax(ms_output, axis=1)
