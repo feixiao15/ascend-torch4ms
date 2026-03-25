@@ -10,6 +10,9 @@ sentencepiece>=0.1.99
 torch==2.7.1
 torchvision==0.22.1
 torchaudio==2.7.1
+<<<<<<< HEAD
 
+=======
+>>>>>>> 90c46e8712a053c30a7c1ab0aa64e877895518df
 # Optional utilities (commonly used in this repo's tests)
 mindnlp
