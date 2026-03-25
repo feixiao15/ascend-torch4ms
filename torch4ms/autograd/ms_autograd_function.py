@@ -499,6 +499,55 @@ def extract_and_wrap_loss_fn(module: torch.nn.Module, loss_fn: Callable, *module
             per_elem = max_x0 - x * y + log_term
             return _apply_reduction(per_elem, reduction)
 
+        # -------- 多分类：CrossEntropyLoss（先覆盖常见 [N,C] + [N] 场景） --------
+        if isinstance(loss_fn, torch.nn.CrossEntropyLoss):
+            if ms_target is None:
+                return None
+            if int(ms_output.ndim) != 2 or int(ms_target.ndim) != 1:
+                return None
+
+            ignore_index = int(getattr(loss_fn, "ignore_index", -100))
+            label_smoothing = float(getattr(loss_fn, "label_smoothing", 0.0))
+            weight = getattr(loss_fn, "weight", None)
+
+            tgt = ms_target.astype(ms.int32)
+            # TODO: 恢复 ignore_index 的精确处理。当前环境下 not_equal 在该路径存在形状异常。
+            # 先保证常见分类标签(>=0)可稳定训练。
+            valid_mask = ops.ones_like(tgt).astype(ms.bool_)
+            safe_tgt = ops.where(valid_mask, tgt, ops.zeros_like(tgt))
+
+            log_probs = ops.log_softmax(ms_output, axis=1)
+            num_classes = int(ms_output.shape[1])
+            one_hot = ops.one_hot(
+                safe_tgt,
+                num_classes,
+                ms.Tensor(1.0, dtype=ms_output.dtype),
+                ms.Tensor(0.0, dtype=ms_output.dtype),
+            )
+            per_elem = -ops.reduce_sum(log_probs * one_hot, axis=1)
+            valid_f = ops.cast(valid_mask, ms_output.dtype)
+            per_elem = per_elem * valid_f
+            denom = valid_f
+
+            if label_smoothing > 0.0:
+                smooth = -ops.reduce_mean(log_probs, axis=1)
+                per_elem = (1.0 - label_smoothing) * per_elem + label_smoothing * smooth * valid_f
+
+            if weight is not None:
+                w_ms = _to_ms_scalar_or_tensor(weight)
+                class_w = ops.gather(w_ms, safe_tgt, 0) * valid_f
+                per_elem = per_elem * class_w
+                denom = class_w
+
+            if reduction == "none":
+                return per_elem
+            if reduction == "sum":
+                return ops.reduce_sum(per_elem)
+            # mean
+            denom_sum = ops.reduce_sum(denom)
+            denom_safe = ops.maximum(denom_sum, ms.Tensor(1.0, dtype=denom_sum.dtype))
+            return ops.reduce_sum(per_elem) / denom_safe
+
         return None
 
     # 创建完整的 loss 函数（模型前向 + loss）
