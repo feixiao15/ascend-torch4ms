@@ -1129,6 +1129,125 @@ def _functional_max_pool2d(
     return output
 
 
+@register_function(torch.nn.functional.cross_entropy)
+def functional_cross_entropy(
+    input,
+    target,
+    weight=None,
+    size_average=None,
+    ignore_index=-100,
+    reduce=None,
+    reduction="mean",
+    label_smoothing=0.0,
+):
+    # Keep legacy arguments behavior aligned with PyTorch.
+    if reduce is not None:
+        reduction = "mean" if reduce else "none"
+    if size_average is not None and reduction != "none":
+        reduction = "mean" if size_average else "sum"
+
+    if int(input.ndim) < 2:
+        raise torch4ms.tensor.OperatorNotFound("cross_entropy expects input with dim >= 2")
+
+    num_classes = int(input.shape[1])
+    in_dtype = input.dtype
+    ls = float(label_smoothing)
+
+    # soft target path: target has same shape as input
+    if int(target.ndim) == int(input.ndim):
+        if tuple(target.shape) != tuple(input.shape):
+            raise torch4ms.tensor.OperatorNotFound(
+                "cross_entropy soft target requires target shape equal to input shape"
+            )
+        if ignore_index != -100:
+            raise torch4ms.tensor.OperatorNotFound(
+                "cross_entropy soft target does not support ignore_index"
+            )
+        log_probs = mops.log_softmax(input, axis=1)
+        if weight is not None:
+            w = weight
+            if getattr(w, "dtype", None) != in_dtype:
+                w = mops.cast(w, in_dtype)
+            view_shape = (1, num_classes) + (1,) * (int(input.ndim) - 2)
+            log_probs = log_probs * mops.reshape(w, view_shape)
+
+        per_elem = -mops.reduce_sum(target * log_probs, axis=1)
+        if reduction == "none":
+            return per_elem
+        if reduction == "sum":
+            return mops.reduce_sum(per_elem)
+        if reduction == "mean":
+            return mops.reduce_mean(per_elem)
+        raise ValueError(f"Unsupported reduction: {reduction}")
+
+    # hard target path: target shape is input.shape without class dim
+    expected_target_shape = tuple(input.shape[:1]) + tuple(input.shape[2:])
+    if tuple(target.shape) != expected_target_shape:
+        raise torch4ms.tensor.OperatorNotFound(
+            "cross_entropy hard target requires target shape = input.shape without class dimension"
+        )
+
+    if getattr(target, "dtype", None) not in (ms.int32, ms.int64):
+        target = mops.cast(target, ms.int32)
+
+    # Flatten to [M, C] / [M] where M = N * d1 * ... * dk
+    rank = int(input.ndim)
+    if rank == 2:
+        logits_flat = input
+        target_flat = target
+    else:
+        perm = (0,) + tuple(range(2, rank)) + (1,)
+        logits_flat = mops.reshape(mops.transpose(input, perm), (-1, num_classes))
+        target_flat = mops.reshape(target, (-1,))
+
+    valid_mask = mops.not_equal(
+        target_flat,
+        ms.Tensor(int(ignore_index), dtype=target_flat.dtype),
+    )
+    valid_f = mops.cast(valid_mask, in_dtype)
+    safe_target = mops.where(valid_mask, target_flat, mops.zeros_like(target_flat))
+
+    log_probs = mops.log_softmax(logits_flat, axis=1)
+    one_hot = mops.one_hot(
+        safe_target,
+        num_classes,
+        ms.Tensor(1.0, dtype=in_dtype),
+        ms.Tensor(0.0, dtype=in_dtype),
+    )
+    nll = -mops.reduce_sum(log_probs * one_hot, axis=1) * valid_f
+    smooth = -mops.reduce_mean(log_probs, axis=1) * valid_f
+
+    denom = valid_f
+    if weight is not None:
+        w = weight
+        if getattr(w, "dtype", None) != in_dtype:
+            w = mops.cast(w, in_dtype)
+        class_w = mops.gather(w, safe_target, 0) * valid_f
+        nll = nll * class_w
+        smooth = smooth * class_w
+        denom = class_w
+
+    if ls > 0.0:
+        loss_flat = (1.0 - ls) * nll + ls * smooth
+    else:
+        loss_flat = nll
+
+    if rank == 2:
+        per_elem = loss_flat
+    else:
+        per_elem = mops.reshape(loss_flat, expected_target_shape)
+
+    if reduction == "none":
+        return per_elem
+    if reduction == "sum":
+        return mops.reduce_sum(loss_flat)
+    if reduction == "mean":
+        denom_sum = mops.reduce_sum(denom)
+        denom_safe = mops.maximum(denom_sum, ms.Tensor(1.0, dtype=denom_sum.dtype))
+        return mops.reduce_sum(loss_flat) / denom_safe
+    raise ValueError(f"Unsupported reduction: {reduction}")
+
+
 @register_function(torch.conv1d)
 @register_function(torch.nn.functional.conv1d)
 def functional_conv1d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
