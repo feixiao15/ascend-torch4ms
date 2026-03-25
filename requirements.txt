@@ -7,9 +7,9 @@ immutabledict>=4.2.0
 sentencepiece>=0.1.99
 
 # Frontend API (torch4ms uses torch APIs)
-torch==2.1.*
-torchvision==0.16.*
-torchaudio==2.1.*
+torch==2.7.1
+torchvision==0.22.1
+torchaudio==2.7.1
 
 # Optional utilities (commonly used in this repo's tests)
 mindnlp
